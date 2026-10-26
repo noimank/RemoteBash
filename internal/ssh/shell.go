@@ -40,6 +40,15 @@ const (
 	startPrefix = "__RBSH_START__"
 	donePrefix  = "__RBSH_DONE__"
 	readyMarker = "__RBSH_READY__"
+
+	// idlePrefix/idleSuffix frame the per-command prompt marker that
+	// buildPayload seeds into PS1: idlePrefix + token + ":" + $PWD +
+	// idleSuffix, with $PWD parameter-expanded by bash at prompt time. A ^C
+	// interrupt aborts the payload line before the done sentinel can print,
+	// so the reprinted prompt is the only reliable end-of-command signal —
+	// resolved by scanLocked (exit 130, partial output, real cwd).
+	idlePrefix = "__RBSH_IDLE__"
+	idleSuffix = "@@"
 )
 
 // Max bytes to buffer when the terminal path is active (512 KiB).
@@ -60,6 +69,17 @@ const (
 // is exceeded. The %d verb receives the number of bytes omitted.
 const truncationNoticeFmt = "\n\n[RemoteBash: output truncated — %d bytes omitted. " +
 	"Use head/tail or redirect to a file (> /path/to/file) for full output.]\n\n"
+
+// DefaultExecTimeout bounds every remote_shell execution. It is a watchdog
+// for a command the agent walked away from (e.g. stuck on an interactive
+// prompt), not a work-time limit — legitimate long work belongs in the
+// background (nohup … &) where it is invisible to the watchdog.
+const DefaultExecTimeout = 10 * time.Minute
+
+// InterruptGrace is how long a ^C-signalled command has to unwind (print its
+// done sentinel) before the shell is torn down. Shared by the watchdog in
+// waitForResult and RemoteSession.Interrupt.
+const InterruptGrace = 5 * time.Second
 
 // ── ANSI stripping ────────────────────────────────────────────────────
 
@@ -134,9 +154,11 @@ type tapEntry struct {
 }
 
 type pendingCmd struct {
-	pattern *regexp.Regexp
-	token   string // cached for fast done-prefix scanning via bytes.LastIndex
-	result  chan cmdResult
+	pattern   *regexp.Regexp
+	token     string // cached for fast done-prefix scanning via bytes.LastIndex
+	result    chan cmdResult
+	command   string    // original command text, for busy-rejection diagnostics
+	startedAt time.Time // ditto
 }
 
 type cmdResult struct {
@@ -144,6 +166,7 @@ type cmdResult struct {
 	exitCode  int
 	cwd       string
 	err       error
+	partial   bool // resolved from the idle prompt: capture is partial, clean accordingly
 }
 
 // NewPersistentShell creates an unstarted PersistentShell.
@@ -410,6 +433,39 @@ func (s *PersistentShell) scanLocked() {
 		// legitimate output), keep scanning — it wasn't our sentinel.
 	}
 
+	// Idle detection: a ^C interrupt makes interactive bash abort the whole
+	// payload line, so the done sentinel never prints — but the shell
+	// reprints its prompt, which the payload pre-seeded with a per-command
+	// marker. Seeing it means the shell is idle again: resolve the command
+	// as interrupted (exit 130, partial output, real cwd) and keep the
+	// session alive.
+	idleKey := []byte(idlePrefix + s.pending.token + ":")
+	if idx := bytes.Index(s.buf, idleKey); idx >= 0 {
+		rest := s.buf[idx+len(idleKey):]
+		if end := bytes.Index(rest, []byte(idleSuffix)); end >= 0 {
+			cwd := string(rest[:end])
+			raw := s.buf[:idx]
+			// Drop the prompt line itself (and any PROMPT_COMMAND output
+			// glued in front of it) from the captured output.
+			if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
+				raw = raw[:nl+1]
+			}
+			rawOutput := make([]byte, len(raw))
+			copy(rawOutput, raw)
+			s.buf = s.buf[idx+len(idleKey)+end+len(idleSuffix):]
+
+			p := s.pending
+			s.pending = nil
+			select {
+			case p.result <- cmdResult{rawOutput: rawOutput, exitCode: 130, cwd: cwd, partial: true}:
+			default:
+			}
+			return
+		}
+		// Marker prefix seen but $PWD not complete yet — wait for more bytes.
+		return
+	}
+
 	// Enforce max output buffer while waiting for the done sentinel.
 	// Guards against OOM from runaway output (cat /dev/zero, yes, find /, etc.).
 	if len(s.buf) > maxOutputBytes {
@@ -480,7 +536,13 @@ func (s *PersistentShell) dispatch(command string) (chan cmdResult, string, erro
 
 	token := randomToken()
 	resultCh := make(chan cmdResult, 1)
-	s.pending = &pendingCmd{pattern: s.donePattern(token), token: token, result: resultCh}
+	s.pending = &pendingCmd{
+		pattern:   s.donePattern(token),
+		token:     token,
+		result:    resultCh,
+		command:   command,
+		startedAt: time.Now(),
+	}
 
 	payload := s.buildPayload(command, token)
 	if _, err := s.stdin.Write(payload); err != nil {
@@ -491,7 +553,9 @@ func (s *PersistentShell) dispatch(command string) (chan cmdResult, string, erro
 	return resultCh, token, nil
 }
 
-// waitForResult blocks on the result channel or timeout.
+// waitForResult blocks on the result channel, escalating when the timeout
+// hits: first ^C (preserving the shell and its state), then a full teardown
+// if the command ignores SIGINT within InterruptGrace.
 // Must be called without mu held.
 func (s *PersistentShell) waitForResult(command, token string, timeout time.Duration, resultCh chan cmdResult, t0 time.Time) (*CommandOutput, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
@@ -499,44 +563,107 @@ func (s *PersistentShell) waitForResult(command, token string, timeout time.Dura
 
 	select {
 	case r := <-resultCh:
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		if r.err != nil {
-			return nil, r.err
-		}
-
-		elapsed := time.Since(t0)
-		clean := s.cleanOutput(r.rawOutput, command, token)
-
-		return &CommandOutput{
-			Output:     clean,
-			ExitCode:   r.exitCode,
-			Cwd:        r.cwd,
-			DurationMs: int(elapsed.Milliseconds()),
-		}, nil
-
+		return s.finishResult(command, token, t0, r)
 	case <-ctx.Done():
-		// Capture partial output under mu, then release for Close().
-		s.mu.Lock()
-		partialBuf := make([]byte, len(s.buf))
-		copy(partialBuf, s.buf)
-		s.pending = nil
-		s.mu.Unlock()
-
-		partial := s.cleanPartialOutput(partialBuf, command, token)
-		s.Close()
-
-		detail := fmt.Sprintf(
-			"Command timed out after %v.\nremote_shell cannot answer interactive prompts. "+
-				"The command may be waiting for input; retry with non-interactive flags or "+
-				"include the required input in the command.\n"+
-				"The remote shell session was reset.", timeout.Round(time.Second))
-		if partial != "" {
-			detail += "\nOutput captured before timeout:\n" + partial
+		// Watchdog. ^C first: the shell (cwd, env, functions) survives and
+		// the payload's done sentinel completes with the ^C exit code.
+		if err := s.SendInterrupt(); err == nil {
+			grace := time.NewTimer(InterruptGrace)
+			defer grace.Stop()
+			select {
+			case r := <-resultCh:
+				out, err := s.finishResult(command, token, t0, r)
+				if err == nil {
+					out.Output = fmt.Sprintf(
+						"[RemoteBash: hit the %v execution limit — ^C sent, command interrupted, "+
+							"session preserved. Run long work in the background (nohup … &) and poll "+
+							"to avoid this limit.]\n\n", timeout.Round(time.Second)) + out.Output
+				}
+				return out, err
+			case <-grace.C:
+			}
 		}
-		return nil, fmt.Errorf("%s", detail)
+		return nil, s.teardownTimedOut(command, token, timeout)
 	}
+}
+
+// finishResult converts a resolved cmdResult into a CommandOutput.
+func (s *PersistentShell) finishResult(command, token string, t0 time.Time, r cmdResult) (*CommandOutput, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if r.err != nil {
+		return nil, r.err
+	}
+
+	var clean string
+	if r.partial {
+		clean = s.cleanPartialOutput(r.rawOutput, command, token)
+	} else {
+		clean = s.cleanOutput(r.rawOutput, command, token)
+	}
+	return &CommandOutput{
+		Output:     clean,
+		ExitCode:   r.exitCode,
+		Cwd:        r.cwd,
+		DurationMs: int(time.Since(t0).Milliseconds()),
+	}, nil
+}
+
+// teardownTimedOut captures partial output, resets the shell and returns the
+// timeout error for the caller. Last step of the watchdog escalation after
+// ^C went unanswered.
+func (s *PersistentShell) teardownTimedOut(command, token string, timeout time.Duration) error {
+	s.mu.Lock()
+	partialBuf := make([]byte, len(s.buf))
+	copy(partialBuf, s.buf)
+	s.pending = nil
+	s.mu.Unlock()
+
+	partial := s.cleanPartialOutput(partialBuf, command, token)
+	s.Close()
+
+	detail := fmt.Sprintf(
+		"Command hit the %v execution limit and ignored ^C for %v — the remote shell session was reset.\n"+
+			"remote_shell cannot answer interactive prompts. "+
+			"The command may be waiting for input; retry with non-interactive flags or "+
+			"include the required input in the command.\n"+
+			"For work longer than the limit, run it in the background (nohup … &) and poll.",
+		timeout.Round(time.Second), InterruptGrace)
+	if partial != "" {
+		detail += "\nOutput captured before timeout:\n" + partial
+	}
+	return fmt.Errorf("%s", detail)
+}
+
+// PendingInfo reports the command currently holding the shell, if any.
+// Used for busy-rejection diagnostics and by Interrupt's polling loop.
+func (s *PersistentShell) PendingInfo() (command string, startedAt time.Time, running bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		return "", time.Time{}, false
+	}
+	return s.pending.command, s.pending.startedAt, true
+}
+
+// SendInterrupt writes ^C to the PTY; the line discipline turns it into
+// SIGINT for the foreground process group — identical to a human typing
+// Ctrl+C in the browser terminal. The unwinding command then prints its done
+// sentinel, so the pending Exec resolves normally with the ^C exit code.
+func (s *PersistentShell) SendInterrupt() error {
+	s.mu.Lock()
+	stdin := s.stdin
+	pending := s.pending
+	s.mu.Unlock()
+	if pending == nil {
+		return fmt.Errorf("no command is running")
+	}
+	if stdin == nil {
+		return fmt.Errorf("persistent shell is not running")
+	}
+	_, err := stdin.Write([]byte{0x03})
+	return err
 }
 
 // CommandOutput is the result returned by Run().
@@ -666,8 +793,13 @@ func (s *PersistentShell) Close() {
 
 func (s *PersistentShell) buildPayload(command, token string) []byte {
 	quoted := bashQuote(command)
+	// PS1 comes FIRST so the assignment completes before the interruptible
+	// part of the line. Single-quoted: bash parameter-expands $PWD when the
+	// prompt is printed, handing scanLocked the post-interrupt cwd.
+	idlePS1 := fmt.Sprintf("PS1='%s%s:$PWD%s' ", idlePrefix, token, idleSuffix)
 	payload := fmt.Sprintf(
-		"__rbsh_opts=$-; "+
+		idlePS1+"; "+
+			"__rbsh_opts=$-; "+
 			"case $__rbsh_opts in *e*) set +e; __rbsh_restore_e=1;; *) __rbsh_restore_e=0;; esac; "+
 			"__rbsh_cmd=%s; "+
 			"printf '%s:%s__\\n'; "+

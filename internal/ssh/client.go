@@ -423,17 +423,20 @@ func (s *RemoteSession) EnsureShell() (*PersistentShell, error) {
 
 // Exec runs a command on the persistent interactive shell.
 // Uses lazy connect: establishes the SSH connection on first call.
-// Concurrent callers are serialised via execLock.
+// Concurrent callers are rejected immediately with a busy diagnostic —
+// commands are never queued, so a client that gave up waiting cannot leave
+// a phantom execution behind.
 func (s *RemoteSession) Exec(command string, timeout time.Duration) (*CommandOutput, error) {
-	s.execLock.Lock()
+	if !s.execLock.TryLock() {
+		return nil, s.busyError(timeout)
+	}
 	defer s.execLock.Unlock()
 
 	if err := s.Connect(); err != nil {
 		return nil, fmt.Errorf("ssh connect failed: %w", err)
 	}
 
-	// EnsureShell stays INSIDE the lock: a queued caller must re-check
-	// the shell after waiting.
+	// EnsureShell stays INSIDE the lock: the shell must exist before Run.
 	shell, err := s.EnsureShell()
 	if err != nil {
 		s.Disconnect()
@@ -462,6 +465,71 @@ func (s *RemoteSession) Exec(command string, timeout time.Duration) (*CommandOut
 		s.auditCb(s.Name, command, result)
 	}
 	return result, nil
+}
+
+// Interrupt sends ^C to the command currently holding the shell and waits
+// InterruptGrace for it to unwind. Deliberately does NOT take execLock: the
+// Exec that owns the pending command holds it while parked in waitForResult,
+// so acquiring it here would deadlock. On success the shell survives (cwd,
+// env, functions intact) and the pending Exec receives the command's real
+// output and ^C exit code. If the command ignores ^C, the shell is torn
+// down — the same escalation the watchdog uses.
+func (s *RemoteSession) Interrupt() (string, error) {
+	s.shellLock.Lock()
+	shell := s.shell
+	s.shellLock.Unlock()
+	if shell == nil {
+		return "", fmt.Errorf("no active shell on this client")
+	}
+
+	if err := shell.SendInterrupt(); err != nil {
+		return "", err
+	}
+
+	t0 := time.Now()
+	for {
+		time.Sleep(200 * time.Millisecond)
+		if _, _, running := s.pendingInfo(); !running {
+			return fmt.Sprintf("^C delivered; command unwound in %v — session preserved "+
+				"(cwd/environment intact), the original caller receives its partial output "+
+				"and exit code.", time.Since(t0).Round(100*time.Millisecond)), nil
+		}
+		if time.Since(t0) >= InterruptGrace {
+			break
+		}
+	}
+
+	shell.Close()
+	return "", fmt.Errorf("command ignored ^C for %v — the remote shell session was reset; "+
+		"the original caller receives an error", InterruptGrace)
+}
+
+// busyError describes the command holding the shell so the caller can decide
+// to wait or interrupt. shellLock without execLock is safe here: no lock
+// cycle — the execLock holder acquires shellLock only while we wait on the
+// mutex, not while we hold it.
+func (s *RemoteSession) busyError(limit time.Duration) error {
+	cmd, started, running := s.pendingInfo()
+	if !running {
+		return fmt.Errorf("client busy — a command was just running; retry now")
+	}
+	elapsed := time.Since(started).Round(time.Second)
+	if r := []rune(cmd); len(r) > 80 {
+		cmd = string(r[:80]) + "…"
+	}
+	return fmt.Errorf(
+		"client busy — still running: %q (elapsed %v, %v limit). Commands are never queued: "+
+			"wait for it, or call interrupt_remote_command to send ^C.",
+		cmd, elapsed, limit.Round(time.Second))
+}
+
+func (s *RemoteSession) pendingInfo() (string, time.Time, bool) {
+	s.shellLock.Lock()
+	defer s.shellLock.Unlock()
+	if s.shell == nil {
+		return "", time.Time{}, false
+	}
+	return s.shell.PendingInfo()
 }
 
 // Transfer performs an SFTP file transfer.

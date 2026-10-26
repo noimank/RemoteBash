@@ -13,6 +13,7 @@ import (
 
 	"remotebash/internal/manager"
 	"remotebash/internal/models"
+	"remotebash/internal/ssh"
 )
 
 // MCPBridge holds the MCP server and its tool registrations.
@@ -58,29 +59,23 @@ func (b *MCPBridge) HTTPHandler(transport string) http.Handler {
 func (b *MCPBridge) registerTools() {
 	// ── remote_shell ──────────────────────────────────────────
 	toolRB := mcp.NewTool("remote_shell",
-		mcp.WithDescription(
-			"Execute a shell command on a remote host. "+
-				"Runs against a long-lived, PTY-backed interactive shell per host, "+
-				"so working directory, environment, shell functions, aliases, and history "+
-				"persist across calls. Commands must be non-interactive — prompts that wait "+
-				"for input (rm -i, password prompts, top, vim) block until timeout and then "+
-				"reset the session; use non-interactive flags instead. "+
-				"Use data_transfer for file uploads/downloads. "+
-				"Returns {output, exit_code, cwd}."),
+		mcp.WithDescription(fmt.Sprintf(
+			"Run a shell command on a remote host via a persistent PTY bash — "+
+				"cwd, environment, functions and history persist across calls. "+
+				"Non-interactive only: commands that wait for input (rm -i, vim, "+
+				"password prompts) hang until the %v limit, then get ^C. "+
+				"One command per host: a concurrent call fails immediately — wait, or "+
+				"send ^C via interrupt_remote_command. Never call the same host twice "+
+				"in one parallel block (arrival order is not guaranteed). "+
+				"Work longer than the limit: nohup CMD > LOG 2>&1 & then poll. "+
+				"For file transfer use data_transfer.",
+			ssh.DefaultExecTimeout,
+		)),
 		mcp.WithString("client_name",
 			mcp.Required(),
-			mcp.Description("Remote host name from list_remote_clients."),
+			mcp.Description("Host name from list_remote_clients."),
 		),
-		mcp.WithString("command",
-			mcp.Required(),
-			mcp.Description("Shell command to execute. Runs in a persistent interactive shell, "+
-				"so pipes, redirects, builtins, aliases, functions, and the current working "+
-				"directory behave as in a real terminal."),
-		),
-		mcp.WithNumber("timeout",
-			mcp.Description("Timeout in seconds (1–3600). Increase for long-running builds, "+
-				"installs, or diagnostics."),
-		),
+		mcp.WithString("command", mcp.Required()),
 	)
 
 	b.server.AddTool(toolRB, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -96,13 +91,6 @@ func (b *MCPBridge) registerTools() {
 		if err != nil {
 			return mcpError(fmt.Sprintf("Invalid parameter: %v", err)), nil
 		}
-		timeout := getInt(args, "timeout", 30)
-		if timeout < 1 {
-			timeout = 1
-		}
-		if timeout > 3600 {
-			timeout = 3600
-		}
 
 		sess, err := b.mgr.Get(clientName)
 		if err != nil {
@@ -110,7 +98,7 @@ func (b *MCPBridge) registerTools() {
 			return mcpError(fmt.Sprintf("Client '%s' not found: %v", clientName, err)), nil
 		}
 
-		result, err := sess.Exec(command, time.Duration(timeout)*time.Second)
+		result, err := sess.Exec(command, ssh.DefaultExecTimeout)
 		if err != nil {
 			return mcpError(fmt.Sprintf("SSH command failed: %v", err)), nil
 		}
@@ -123,13 +111,49 @@ func (b *MCPBridge) registerTools() {
 		return mcpResult(output)
 	})
 
+	// ── interrupt_remote_command ──────────────────────────────
+	toolInt := mcp.NewTool("interrupt_remote_command",
+		mcp.WithDescription(fmt.Sprintf(
+			"Send ^C to the command running on a host. Use when remote_shell reports "+
+				"it busy or a command looks stuck. If the command exits within %v the "+
+				"session survives and the original remote_shell call returns the partial "+
+				"output and exit code; otherwise the shell is reset.",
+			ssh.InterruptGrace,
+		)),
+		mcp.WithString("client_name",
+			mcp.Required(),
+			mcp.Description("Host name from list_remote_clients."),
+		),
+	)
+
+	b.server.AddTool(toolInt, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := req.Params.Arguments.(map[string]any)
+		if !ok {
+			return mcpError("invalid arguments: expected object"), nil
+		}
+		clientName, err := getString(args, "client_name", true)
+		if err != nil {
+			return mcpError(fmt.Sprintf("Invalid parameter: %v. Use list_remote_clients to get available host names.", err)), nil
+		}
+
+		sess, err := b.mgr.Get(clientName)
+		if err != nil {
+			slog.Warn("MCP client not found", "client", clientName)
+			return mcpError(fmt.Sprintf("Client '%s' not found: %v", clientName, err)), nil
+		}
+
+		msg, err := sess.Interrupt()
+		if err != nil {
+			return mcpError(fmt.Sprintf("Interrupt failed: %v", err)), nil
+		}
+		return mcpResult(map[string]string{"status": "interrupted", "detail": msg})
+	})
+
 	// ── list_remote_clients ───────────────────────────────────
 	toolList := mcp.NewTool("list_remote_clients",
 		mcp.WithDescription(
-			"List all enabled remote hosts. "+
-				"Returns [{client_name, host, port, user, cwd, safe_rm, shell_type}, ...]. "+
-				"shell_type is the detected remote shell (e.g. ash, bash, dash, zsh). "+
-				"Raises an error if no hosts are configured yet."),
+			"List enabled remote hosts: " +
+				"[{client_name, host, port, user, cwd, safe_rm, shell_type}]."),
 	)
 
 	b.server.AddTool(toolList, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -163,25 +187,21 @@ func (b *MCPBridge) registerTools() {
 	// ── data_transfer ─────────────────────────────────────────
 	toolDT := mcp.NewTool("data_transfer",
 		mcp.WithDescription(
-			"Transfer files between this server and a remote host via SFTP. "+
-				"Returns {success, direction, src, dst, size_bytes, duration_ms, bytes_per_sec}."),
+			"Upload or download a file between this server and a remote host via SFTP."),
 		mcp.WithString("client_name",
 			mcp.Required(),
-			mcp.Description("Remote host name from list_remote_clients."),
+			mcp.Description("Host name from list_remote_clients."),
 		),
 		mcp.WithString("src",
 			mcp.Required(),
-			mcp.Description("Source file path. When direction is 'local2remote', this is a path on "+
-				"the server machine; when 'remote2local', this is a path on the remote SSH host."),
+			mcp.Description("Source path (server side for uploads, remote side for downloads)."),
 		),
 		mcp.WithString("dst",
 			mcp.Required(),
-			mcp.Description("Destination file path. When direction is 'local2remote', this is a path on "+
-				"the remote SSH host; when 'remote2local', this is a path on the server machine."),
+			mcp.Description("Destination path (remote side for uploads, server side for downloads)."),
 		),
 		mcp.WithString("direction",
-			mcp.Description("Transfer direction: 'local2remote' (upload local → remote) "+
-				"or 'remote2local' (download remote → local). Default: 'local2remote'."),
+			mcp.Description("'local2remote' (upload) or 'remote2local' (download). Default local2remote."),
 		),
 	)
 
@@ -280,26 +300,6 @@ func getString(args map[string]any, key string, required bool, defaults ...strin
 		return "", fmt.Errorf("parameter '%s' must not be empty", key)
 	}
 	return s, nil
-}
-
-func getInt(args map[string]any, key string, defaultVal int) int {
-	if args == nil {
-		return defaultVal
-	}
-	v, ok := args[key]
-	if !ok {
-		return defaultVal
-	}
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
-	case int64:
-		return int(n)
-	default:
-		return defaultVal
-	}
 }
 
 func mcpResult(v any) (*mcp.CallToolResult, error) {

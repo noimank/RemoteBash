@@ -455,3 +455,23 @@ func TestCleanOutput_CatCRLFFile(t *testing.T) {
 		t.Errorf("cleanOutput = %q, want %q", clean, want)
 	}
 }
+
+func TestBuildPayload_SeedsIdlePromptMarker(t *testing.T) {
+	s := NewPersistentShell(nil, 100, 30, false, "", "")
+	p := string(s.buildPayload("echo hi", "tok123"))
+
+	want := "PS1='__RBSH_IDLE__tok123:$PWD@@'"
+	if !strings.Contains(p, want) {
+		t.Fatalf("payload missing idle PS1 marker %q:\n%s", want, p)
+	}
+	// Marker must be assigned BEFORE the interruptible eval so the
+	// assignment survives a ^C line-abort.
+	if strings.Index(p, "PS1='") > strings.Index(p, "eval") {
+		t.Fatalf("PS1 marker must precede eval:\n%s", p)
+	}
+	for _, part := range []string{"eval \"$__rbsh_cmd\"", "__RBSH_DONE__:tok123:"} {
+		if !strings.Contains(p, part) {
+			t.Fatalf("payload missing %q:\n%s", part, p)
+		}
+	}
+}
