@@ -485,6 +485,35 @@ func TestBuildPayload_HasNoSentinelLiterals(t *testing.T) {
 	}
 }
 
+// A shell whose rc — or a previous debugging command — enabled xtrace/verbose
+// prints the whole wrapper, framing included, into the capture. Every payload
+// must clear those options *before* the framing starts, so only the first
+// command's trace can leak (and that lands before the start sentinel, which the
+// scanner discards).
+func TestBuildPayload_DisablesTraceAndVerboseFirst(t *testing.T) {
+	s := NewPersistentShell(nil, 100, 30, false, "", "")
+	token := "abc123def456abc123def456abc1"
+	p := string(s.buildPayload("echo hi", token))
+
+	if !strings.HasPrefix(p, "set +x; set +v; ") {
+		t.Fatalf("payload must clear xtrace/verbose before framing: %s", p)
+	}
+	// The exit status is expanded by the done printf itself, keeping the
+	// trailer to a single command whose trace is easy to strip.
+	if !strings.Contains(p, `"$?"`) {
+		t.Fatalf("done frame must expand $? directly: %s", p)
+	}
+	if strings.Contains(p, "__rbsh_e") {
+		t.Fatalf("obsolete __rbsh_e capture must be gone: %s", p)
+	}
+}
+
+func TestQuietTerminal_DisablesTraceAndVerbose(t *testing.T) {
+	if !strings.HasPrefix(quietTerminal, "set +x; set +v; ") {
+		t.Fatalf("quietTerminal must start by disabling xtrace/verbose: %s", quietTerminal)
+	}
+}
+
 func TestInitPayload_SeedsSentinelVariables(t *testing.T) {
 	init := initPayload()
 	for _, want := range []string{
@@ -603,5 +632,58 @@ func TestCleanOutput_KeepsForeignSentinelText(t *testing.T) {
 	got := sh.cleanOutput(raw, "echo x", token)
 	if got != "__RBSH_START__:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb__\nreal output" {
 		t.Errorf("foreign sentinel text was stripped: %q", got)
+	}
+}
+
+// When the executed command enables tracing for itself (set -x; …), the shell
+// traces every simple command — including the wrapper's done printf. That
+// trailer trace is not command output and must be stripped; the command's own
+// trace lines are what the caller asked for and stay.
+func TestCleanOutput_StripsDonePrintfTrace(t *testing.T) {
+	sh := &PersistentShell{}
+	token := "08d0f15492b75490b14acc43f755765f"
+	raw := []byte("echo HI\nHI\necho THERE\nTHERE\n" +
+		"printf '%s:%s:%s:CWD:%s__\\n' __RBSH_DONE__ " + token + " 0 /home/noimank\n")
+
+	got := sh.cleanOutput(raw, "set -x; echo HI; echo THERE", token)
+	want := "echo HI\nHI\necho THERE\nTHERE"
+	if got != want {
+		t.Errorf("trailer trace not stripped:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+// Older payloads captured $? into __rbsh_e, so their traced trailer was two
+// lines. Keep stripping those as a safety net, but only when a done-frame trace
+// proves the trailer was traced.
+func TestCleanOutput_StripsLegacyExitTrace(t *testing.T) {
+	sh := &PersistentShell{}
+	token := "08d0f15492b75490b14acc43f755765f"
+	raw := []byte("OUT\n__rbsh_e=0 \n" +
+		"printf '%s:%s:%s:CWD:%s__\\n' __RBSH_DONE__ " + token + " 0 /home/noimank\n")
+
+	if got := sh.cleanOutput(raw, "echo OUT", token); got != "OUT" {
+		t.Errorf("legacy trailer trace not stripped: %q", got)
+	}
+}
+
+// The tail stripper must not eat real output that merely resembles wrapper
+// bookkeeping: without a done-frame trace, nothing is stripped.
+func TestCleanOutput_KeepsTrailingSetPlusX(t *testing.T) {
+	sh := &PersistentShell{}
+	token := "08d0f15492b75490b14acc43f755765f"
+	raw := []byte("mode: debug\nset +x")
+	if got := sh.cleanOutput(raw, "cat mode.txt", token); got != "mode: debug\nset +x" {
+		t.Errorf("real output was stripped: %q", got)
+	}
+}
+
+// A done sentinel that carries a different command's token is real output, not
+// this command's framing.
+func TestCleanOutput_KeepsForeignDoneTrace(t *testing.T) {
+	sh := &PersistentShell{}
+	token := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	line := "printf '%s:%s:%s:CWD:%s__\\n' __RBSH_DONE__ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 0 /tmp"
+	if got := sh.cleanOutput([]byte("log\n"+line), "cat log", token); got != "log\n"+line {
+		t.Errorf("foreign done trace was stripped: %q", got)
 	}
 }

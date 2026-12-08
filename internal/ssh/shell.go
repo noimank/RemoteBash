@@ -46,18 +46,22 @@ const (
 	interruptExitCode = 130
 )
 
-// quietTerminal silences input echo for every supported shell. stty -echo
-// covers the kernel; set +o emacs/vi disables bash/ksh/readline line editing
-// and unsetopt zle disables zsh's. Each shell ignores the idiom it does not
-// know (the resulting stderr is discarded), so no branching on shell identity
-// is needed and a shell with no line editor is unaffected.
+// quietTerminal silences input echo and shell tracing for every supported
+// shell. stty -echo covers the kernel; set +o emacs/vi disables bash/ksh/readline
+// line editing and unsetopt zle disables zsh's. `set +x; set +v` disables the
+// shell's own xtrace/verbose, which a debugging command or an rc file can leave
+// on: tracing makes the shell print the command wrapper — framing included —
+// into the captured output. Each shell ignores the idiom it does not know (the
+// resulting stderr is discarded), so no branching on shell identity is needed
+// and a shell with no line editor is unaffected.
 //
 // Prompt variables are blanked in the same step: the MCP shell needs no prompt,
 // and an empty prompt keeps shell-rendered prompt fragments out of the captured
 // output. PS1..PS4 are POSIX/bourne; PROMPT/RPROMPT/RPS1 and the promptcr/sp
 // options are zsh's, where PS1 alone does not control the rendered prompt.
 // Assigning them in shells that lack them is harmless.
-const quietTerminal = "{ set +o emacs; set +o vi; } 2>/dev/null; " +
+const quietTerminal = "set +x; set +v; " +
+	"{ set +o emacs; set +o vi; } 2>/dev/null; " +
 	"{ unsetopt zle; } 2>/dev/null; " +
 	"stty -echo 2>/dev/null; " +
 	"PS1=''; PS2=''; PS3=''; PS4=''; " +
@@ -875,19 +879,32 @@ func (s *PersistentShell) Close() {
 // reproduce a sentinel, so an echoed payload can never be mistaken for command
 // framing. Everything here is POSIX sh — no PS1, PROMPT_COMMAND, trap, or
 // readline/zle dependency.
+//
+// The payload starts with `set +x; set +v`. A previous command (or an rc file)
+// can leave the shell's xtrace/verbose enabled; tracing then echoes every
+// wrapper line — the trailer included — into the capture. The first command's
+// own trace lands before the start sentinel and is discarded by the scanner.
+// The options are deliberately not restored: this is a machine channel and a
+// command's trace setting must not silently poison later calls. Tracing enabled
+// *inside* a command still applies to the rest of that command; the trailer's
+// trace is removed by cleanOutput.
+//
+// The done frame expands "$?" in the printf itself: that keeps the exit-code
+// capture in the same command that prints the frame, so tracing the trailer
+// leaves at most one extra line to strip (instead of an assignment + printf).
 func (s *PersistentShell) buildPayload(command, token string) []byte {
 	quoted := bashQuote(command)
 	payload := fmt.Sprintf(
-		"__rbsh_tok=%s; "+
+		"set +x; set +v; "+
+			"__rbsh_tok=%s; "+
 			"__rbsh_o=$-; "+
 			"case $__rbsh_o in *e*) set +e; __rbsh_re=1;; *) __rbsh_re=0;; esac; "+
 			"__rbsh_cmd=%s; "+
 			"printf '%%s:%%s__\\n' \"$__rbsh_st\" \"$__rbsh_tok\"; "+
 			"eval \"$__rbsh_cmd\"; "+
-			"__rbsh_e=$?; "+
-			"printf '%%s:%%s:%%s:CWD:%%s__\\n' \"$__rbsh_dn\" \"$__rbsh_tok\" \"$__rbsh_e\" \"$PWD\"; "+
+			"printf '%%s:%%s:%%s:CWD:%%s__\\n' \"$__rbsh_dn\" \"$__rbsh_tok\" \"$?\" \"$PWD\"; "+
 			"[ \"$__rbsh_re\" = 1 ] && set -e; "+
-			"unset __rbsh_cmd __rbsh_e __rbsh_o __rbsh_re\n",
+			"unset __rbsh_cmd __rbsh_o __rbsh_re\n",
 		token, quoted,
 	)
 	return []byte(payload)
@@ -1153,7 +1170,55 @@ func (s *PersistentShell) cleanOutput(raw []byte, command, token string) string 
 		lines = lines[:len(lines)-1]
 	}
 
+	// Strip a trailing wrapper trace. When the executed command itself enables
+	// shell tracing (`set -x; ...`) the shell echoes the framing trailer before
+	// printing it, so the capture can end with, e.g.:
+	//
+	//	printf '%s:%s:%s:CWD:%s__\n' __RBSH_DONE__ <token> 0 /home/x
+	//
+	// Carry-over tracing is cleared at the start of the next payload, so this is
+	// the only wrapper artifact that can survive. The command's own trace lines
+	// are preserved — the user asked for them — but its wrapper trailer is not
+	// part of the output.
+	lines = stripTrailingFrameTrace(lines, token)
+
+	// Removing the trace may expose blank lines again.
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+
 	return strings.Join(lines, "\n")
+}
+
+// wrapperExitTraceRe matches the trailer trace that expanded the exit-code
+// variable used by older payloads (__rbsh_e=$? prints as "__rbsh_e=0"). It is
+// only stripped after a done-frame trace has been seen, so a command that merely
+// prints those characters is left alone.
+var wrapperExitTraceRe = regexp.MustCompile(`__rbsh_e=-?\d+\s*$`)
+
+// stripTrailingFrameTrace removes the wrapper's own xtrace lines from the end of
+// a capture. The done printf trace must carry this command's random token, the
+// done sentinel literal (xtrace prints the expanded value), and "printf";
+// requiring all three keeps legitimate output untouched — the token is generated
+// per command and never appears in the command text.
+func stripTrailingFrameTrace(lines []string, token string) []string {
+	sawFrameTrace := false
+	for len(lines) > 0 {
+		last := strings.TrimSpace(lines[len(lines)-1])
+		if strings.Contains(last, token) &&
+			strings.Contains(last, donePrefix) &&
+			strings.Contains(last, "printf") {
+			lines = lines[:len(lines)-1]
+			sawFrameTrace = true
+			continue
+		}
+		if sawFrameTrace && wrapperExitTraceRe.MatchString(last) {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		break
+	}
+	return lines
 }
 
 func (s *PersistentShell) cleanPartialOutput(raw []byte, command, token string) string {
