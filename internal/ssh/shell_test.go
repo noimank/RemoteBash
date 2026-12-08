@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -456,22 +457,151 @@ func TestCleanOutput_CatCRLFFile(t *testing.T) {
 	}
 }
 
-func TestBuildPayload_SeedsIdlePromptMarker(t *testing.T) {
+func TestBuildPayload_HasNoSentinelLiterals(t *testing.T) {
 	s := NewPersistentShell(nil, 100, 30, false, "", "")
-	p := string(s.buildPayload("echo hi", "tok123"))
+	token := "abc123def456abc123def456abc1"
+	p := string(s.buildPayload("echo hi", token))
 
-	want := "PS1='__RBSH_IDLE__tok123:$PWD@@'"
-	if !strings.Contains(p, want) {
-		t.Fatalf("payload missing idle PS1 marker %q:\n%s", want, p)
-	}
-	// Marker must be assigned BEFORE the interruptible eval so the
-	// assignment survives a ^C line-abort.
-	if strings.Index(p, "PS1='") > strings.Index(p, "eval") {
-		t.Fatalf("PS1 marker must precede eval:\n%s", p)
-	}
-	for _, part := range []string{"eval \"$__rbsh_cmd\"", "__RBSH_DONE__:tok123:"} {
-		if !strings.Contains(p, part) {
-			t.Fatalf("payload missing %q:\n%s", part, p)
+	// Sentinels must never appear literally in the payload: a shell that echoes
+	// its input (zsh's zle does) would otherwise reproduce them, and the echoed
+	// line could be parsed as command framing. They live in $__rbsh_st /
+	// $__rbsh_dn instead, seeded once by initPayload.
+	for _, lit := range []string{startPrefix, donePrefix} {
+		if strings.Contains(p, lit) {
+			t.Fatalf("payload contains sentinel literal %q: %s", lit, p)
 		}
+	}
+	if !strings.Contains(p, token) {
+		t.Fatalf("payload missing token: %s", p)
+	}
+	// Framing is printed from the variables, not from literals.
+	for _, part := range []string{`"$__rbsh_st"`, `"$__rbsh_dn"`} {
+		if !strings.Contains(p, part) {
+			t.Fatalf("payload missing framing var %q: %s", part, p)
+		}
+	}
+	if !strings.Contains(p, `eval "$__rbsh_cmd"`) {
+		t.Fatalf("payload missing eval: %s", p)
+	}
+}
+
+func TestInitPayload_SeedsSentinelVariables(t *testing.T) {
+	init := initPayload()
+	for _, want := range []string{
+		"__rbsh_st='" + startPrefix + "'",
+		"__rbsh_dn='" + donePrefix + "'",
+	} {
+		if !strings.Contains(init, want) {
+			t.Fatalf("init missing %q: %s", want, init)
+		}
+	}
+	// The MCP shell needs no prompt at all; touching PS1 would couple framing
+	// to prompt semantics, which differ between shells.
+	if strings.Contains(init, "PS1") {
+		t.Fatalf("init must not touch PS1: %s", init)
+	}
+}
+
+// The probe line is what resolves an interrupted command: every interactive
+// shell aborts the payload line on ^C, so the payload's own done sentinel never
+// prints. The probe prints a complete frame with the interrupt exit code and
+// the live cwd using only POSIX printf.
+func TestProbePayload_EmitsCompleteInterruptFrame(t *testing.T) {
+	s := NewPersistentShell(nil, 100, 30, false, "", "")
+	token := "abc123def456abc123def456abc1"
+	p := s.probePayload(token)
+
+	if !strings.Contains(p, `"$__rbsh_dn"`) {
+		t.Fatalf("probe does not use the done sentinel variable: %s", p)
+	}
+	if !strings.Contains(p, token) {
+		t.Fatalf("probe missing token: %s", p)
+	}
+	if !strings.Contains(p, fmt.Sprint(interruptExitCode)) {
+		t.Fatalf("probe missing interrupt exit code: %s", p)
+	}
+	if !strings.Contains(p, "CWD:") || !strings.Contains(p, `"$PWD"`) {
+		t.Fatalf("probe missing cwd capture: %s", p)
+	}
+	// No sentinel literal: the probe line can itself be echoed.
+	for _, lit := range []string{startPrefix, donePrefix} {
+		if strings.Contains(p, lit) {
+			t.Fatalf("probe contains sentinel literal %q: %s", lit, p)
+		}
+	}
+}
+
+// The probe's frame must be recognised by the same done regex the payload uses,
+// with exit 130 and the real cwd, and the partial output preserved.
+func TestProbePayload_ParsedByDonePattern(t *testing.T) {
+	s := NewPersistentShell(nil, 100, 30, false, "", "")
+	token := "abc123def456abc123def456abc1"
+
+	buf := []byte(startPrefix + ":" + token + "__\r\nPARTIAL\r\n" +
+		donePrefix + ":" + token + ":130:CWD:/home/noimank__\r\n")
+
+	m := s.donePattern(token).FindSubmatch(buf)
+	if m == nil {
+		t.Fatal("probe frame not matched by donePattern")
+	}
+	if got := string(m[2]); got != "130" {
+		t.Errorf("exit code = %q, want 130", got)
+	}
+	if got := string(m[3]); got != "/home/noimank" {
+		t.Errorf("cwd = %q, want /home/noimank", got)
+	}
+	if !strings.Contains(string(m[1]), "PARTIAL") {
+		t.Errorf("partial output lost: %q", m[1])
+	}
+}
+
+// cleanOutput must drop leading blank lines and preserve content, regardless of
+// which shell produced the bytes.
+func TestCleanOutput_TrimsSurroundingBlankLines(t *testing.T) {
+	s := &PersistentShell{}
+	token := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	raw := []byte("\r\n\r\nactual output\r\n\r\n")
+	if got := s.cleanOutput(raw, "echo x", token); got != "actual output" {
+		t.Errorf("cleanOutput = %q, want %q", got, "actual output")
+	}
+}
+func TestCleanOutput_StripsEchoedStartSentinel(t *testing.T) {
+	token := "6f9086745477c19da9920a220f75286f"
+	sh := &PersistentShell{}
+	start := startPrefix + ":" + token + "__"
+	done := donePrefix + ":" + token + ":"
+
+	// Payload echo (with a contiguous sentinel copy) + the real sentinel and
+	// output, then the done sentinel. This is the live byte shape.
+	buf := []byte("echo-junk\r\n" + start + "\r\n" + start + "\r\nOUT0\r\n" +
+		done + "130:CWD:/tmp__\r\n")
+
+	m := sh.donePattern(token).FindSubmatch(buf)
+	if m == nil {
+		t.Fatal("done pattern did not match")
+	}
+	// The captured group does begin with the echoed sentinel — that is the bug.
+	if !strings.HasPrefix(string(m[1]), start) {
+		t.Fatalf("test precondition lost: m[1] = %q", m[1])
+	}
+
+	got := sh.cleanOutput(m[1], "printf OUT0", token)
+	if got != "OUT0" {
+		t.Errorf("cleanOutput = %q, want %q — echoed start sentinel leaked", got, "OUT0")
+	}
+	if strings.Contains(got, startPrefix) {
+		t.Errorf("start sentinel leaked into output: %q", got)
+	}
+}
+
+// A command whose real output happens to start with sentinel-like text must
+// not be mangled: only lines carrying THIS command's token are stripped.
+func TestCleanOutput_KeepsForeignSentinelText(t *testing.T) {
+	sh := &PersistentShell{}
+	token := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	raw := []byte("__RBSH_START__:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb__\nreal output")
+	got := sh.cleanOutput(raw, "echo x", token)
+	if got != "__RBSH_START__:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb__\nreal output" {
+		t.Errorf("foreign sentinel text was stripped: %q", got)
 	}
 }

@@ -41,15 +41,30 @@ const (
 	donePrefix  = "__RBSH_DONE__"
 	readyMarker = "__RBSH_READY__"
 
-	// idlePrefix/idleSuffix frame the per-command prompt marker that
-	// buildPayload seeds into PS1: idlePrefix + token + ":" + $PWD +
-	// idleSuffix, with $PWD parameter-expanded by bash at prompt time. A ^C
-	// interrupt aborts the payload line before the done sentinel can print,
-	// so the reprinted prompt is the only reliable end-of-command signal —
-	// resolved by scanLocked (exit 130, partial output, real cwd).
-	idlePrefix = "__RBSH_IDLE__"
-	idleSuffix = "@@"
+	// Interrupt exit code, reported for a command resolved by the probe line
+	// rather than by its own done sentinel.
+	interruptExitCode = 130
 )
+
+// quietTerminal silences input echo for every supported shell. stty -echo
+// covers the kernel; set +o emacs/vi disables bash/ksh/readline line editing
+// and unsetopt zle disables zsh's. Each shell ignores the idiom it does not
+// know (the resulting stderr is discarded), so no branching on shell identity
+// is needed and a shell with no line editor is unaffected.
+//
+// Prompt variables are blanked in the same step: the MCP shell needs no prompt,
+// and an empty prompt keeps shell-rendered prompt fragments out of the captured
+// output. PS1..PS4 are POSIX/bourne; PROMPT/RPROMPT/RPS1 and the promptcr/sp
+// options are zsh's, where PS1 alone does not control the rendered prompt.
+// Assigning them in shells that lack them is harmless.
+const quietTerminal = "{ set +o emacs; set +o vi; } 2>/dev/null; " +
+	"{ unsetopt zle; } 2>/dev/null; " +
+	"stty -echo 2>/dev/null; " +
+	"PS1=''; PS2=''; PS3=''; PS4=''; " +
+	"PROMPT=''; RPROMPT=''; RPS1=''; " +
+	"PROMPT_EOL_MARK=''; " +
+	"{ unsetopt promptcr; unsetopt promptsp; } 2>/dev/null; " +
+	"true"
 
 // Max bytes to buffer when the terminal path is active (512 KiB).
 const terminalBufMax = 512 * 1024
@@ -166,7 +181,6 @@ type cmdResult struct {
 	exitCode  int
 	cwd       string
 	err       error
-	partial   bool // resolved from the idle prompt: capture is partial, clean accordingly
 }
 
 // NewPersistentShell creates an unstarted PersistentShell.
@@ -227,8 +241,24 @@ func (s *PersistentShell) Start() error {
 
 	go s.readerLoop()
 
-	// Step 1 — Kill echo BEFORE the init payload.
-	if err := s.sendInit("stty -echo 2>/dev/null"); err != nil {
+	// Wait for the shell to take over the terminal before writing anything.
+	// session.Shell() returns as soon as the request is sent; the remote login
+	// shell still has to run its rc files and print its first prompt. Bytes
+	// written in that window are consumed by the login process, not the shell:
+	// on hosts with a slow rc (or a motd banner) the init lines get swallowed or
+	// replayed twice, leaving the sentinel variables unset — which then breaks
+	// every command's framing. Waiting for the first prompt removes the race.
+	if err := s.waitReady(); err != nil {
+		s.Close()
+		return err
+	}
+
+	// Step 1 — Quiet the terminal BEFORE the init payload. stty -echo stops the
+	// kernel from echoing; it does not stop a line editor (zsh's zle, bash's
+	// readline in some modes) from redrawing input itself. Turning both editors
+	// off is attempted unconditionally: each shell ignores the idiom it does not
+	// know, and zle must be off or every payload line is echoed back.
+	if err := s.sendInit(quietTerminal); err != nil {
 		s.Close()
 		return fmt.Errorf("disable echo: %w", err)
 	}
@@ -245,10 +275,8 @@ func (s *PersistentShell) Start() error {
 			return fmt.Errorf("terminal init: %w", err)
 		}
 	} else {
-		if err := s.sendInit("true"); err != nil {
-			s.Close()
-			return fmt.Errorf("mcp init: %w", err)
-		}
+		// MCP path: sentinel seeding is verified below by seedSentinels, which
+		// also retries. Nothing to send here.
 	}
 
 	// Step 3 — Optional init script while echo is OFF.
@@ -272,11 +300,19 @@ func (s *PersistentShell) Start() error {
 		}
 	}
 
-	// MCP path: verify framing works, then detect remote shell type.
+	// MCP path: install the framing variables, then detect the shell type.
+	//
+	// Seeding is verified rather than assumed. A host whose login shell prints a
+	// motd / "Last login:" banner (or sources a slow rc) can still be flushing
+	// that output when init lines arrive, and a line landing in that window is
+	// consumed as input to the login process instead of being executed. The
+	// symptom is a shell that runs commands but whose sentinel variables are
+	// unset, which silently breaks every command's framing. seedSentinels
+	// retries until the variables are visibly in effect.
 	if s.promptTemplate == "" {
-		if _, err := s.Run("true", 15*time.Second); err != nil {
+		if err := s.seedSentinels(); err != nil {
 			s.Close()
-			return fmt.Errorf("shell framing verification failed: %w", err)
+			return err
 		}
 		s.detectShellType()
 		s.mu.Lock()
@@ -312,6 +348,62 @@ func (s *PersistentShell) Start() error {
 func (s *PersistentShell) sendInit(line string) error {
 	_, err := s.stdin.Write([]byte(line + "\n"))
 	return err
+}
+
+// waitReady blocks until the remote login shell has finished starting up and is
+// reading input, so init lines are not consumed by the login process.
+//
+// There is no protocol-level ready signal, so this waits for output to go quiet:
+// a shell that has printed its prompt and stopped emitting bytes is reading
+// stdin. Waiting for silence (rather than for a specific prompt string) keeps
+// this shell-agnostic — prompts differ wildly (bash `$`, zsh with a colour
+// escape, a custom `user@host cwd #`) and any pattern would be a guess.
+func (s *PersistentShell) waitReady() error {
+	const (
+		startupLimit = 15 * time.Second
+		quietFor     = 250 * time.Millisecond
+		pollEvery    = 40 * time.Millisecond
+	)
+
+	deadline := time.Now().Add(startupLimit)
+	var lastLen = -1 // -1: nothing received yet
+	var quietSince time.Time
+
+	for {
+		now := time.Now()
+		if now.After(deadline) {
+			return fmt.Errorf("remote shell did not settle within %v", startupLimit)
+		}
+
+		s.mu.Lock()
+		closed := s.closed
+		n := len(s.buf)
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("remote shell closed during startup")
+		}
+
+		switch {
+		case n != lastLen:
+			// New output (or the first output) — still starting.
+			lastLen = n
+			quietSince = time.Time{}
+		case n > 0:
+			// Size unchanged and output seen: accumulate quiet time.
+			if quietSince.IsZero() {
+				quietSince = now
+			} else if now.Sub(quietSince) >= quietFor {
+				// Settled: the shell printed its prompt and stopped. Drop the
+				// banner so it cannot leak into the first command's capture.
+				s.mu.Lock()
+				s.buf = s.buf[:0]
+				s.mu.Unlock()
+				return nil
+			}
+		}
+
+		time.Sleep(pollEvery)
+	}
 }
 
 // ── Reader loop ──────────────────────────────────────────────────────
@@ -431,39 +523,6 @@ func (s *PersistentShell) scanLocked() {
 		}
 		// If FindSubmatch returned nil (partial match of prefix inside
 		// legitimate output), keep scanning — it wasn't our sentinel.
-	}
-
-	// Idle detection: a ^C interrupt makes interactive bash abort the whole
-	// payload line, so the done sentinel never prints — but the shell
-	// reprints its prompt, which the payload pre-seeded with a per-command
-	// marker. Seeing it means the shell is idle again: resolve the command
-	// as interrupted (exit 130, partial output, real cwd) and keep the
-	// session alive.
-	idleKey := []byte(idlePrefix + s.pending.token + ":")
-	if idx := bytes.Index(s.buf, idleKey); idx >= 0 {
-		rest := s.buf[idx+len(idleKey):]
-		if end := bytes.Index(rest, []byte(idleSuffix)); end >= 0 {
-			cwd := string(rest[:end])
-			raw := s.buf[:idx]
-			// Drop the prompt line itself (and any PROMPT_COMMAND output
-			// glued in front of it) from the captured output.
-			if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
-				raw = raw[:nl+1]
-			}
-			rawOutput := make([]byte, len(raw))
-			copy(rawOutput, raw)
-			s.buf = s.buf[idx+len(idleKey)+end+len(idleSuffix):]
-
-			p := s.pending
-			s.pending = nil
-			select {
-			case p.result <- cmdResult{rawOutput: rawOutput, exitCode: 130, cwd: cwd, partial: true}:
-			default:
-			}
-			return
-		}
-		// Marker prefix seen but $PWD not complete yet — wait for more bytes.
-		return
 	}
 
 	// Enforce max output buffer while waiting for the done sentinel.
@@ -596,12 +655,7 @@ func (s *PersistentShell) finishResult(command, token string, t0 time.Time, r cm
 		return nil, r.err
 	}
 
-	var clean string
-	if r.partial {
-		clean = s.cleanPartialOutput(r.rawOutput, command, token)
-	} else {
-		clean = s.cleanOutput(r.rawOutput, command, token)
-	}
+	clean := s.cleanOutput(r.rawOutput, command, token)
 	return &CommandOutput{
 		Output:     clean,
 		ExitCode:   r.exitCode,
@@ -647,23 +701,45 @@ func (s *PersistentShell) PendingInfo() (command string, startedAt time.Time, ru
 	return s.pending.command, s.pending.startedAt, true
 }
 
-// SendInterrupt writes ^C to the PTY; the line discipline turns it into
-// SIGINT for the foreground process group — identical to a human typing
-// Ctrl+C in the browser terminal. The unwinding command then prints its done
-// sentinel, so the pending Exec resolves normally with the ^C exit code.
+// SendInterrupt stops the running command. It writes ^C, then — once the
+// foreground job has been signalled — writes a probe line that prints a
+// well-formed done frame with the interrupt exit code and the real cwd.
+//
+// The probe is what makes interruption portable. Every interactive shell
+// (bash, zsh, dash, ash) aborts the rest of the current input line when ^C
+// interrupts a foreground job, so the payload's own done sentinel never
+// prints. Relying on the reprinted prompt instead would couple completion
+// detection to PS1/PROMPT_COMMAND/precmd — all shell-specific. A fresh line
+// fed to the now-idle shell is read and executed by every shell alike.
+//
+// The probe is written under mu so it cannot interleave with Close() or a
+// subsequent dispatch.
 func (s *PersistentShell) SendInterrupt() error {
 	s.mu.Lock()
-	stdin := s.stdin
-	pending := s.pending
-	s.mu.Unlock()
-	if pending == nil {
+	defer s.mu.Unlock()
+
+	if s.pending == nil {
 		return fmt.Errorf("no command is running")
 	}
-	if stdin == nil {
+	if s.stdin == nil {
 		return fmt.Errorf("persistent shell is not running")
 	}
-	_, err := stdin.Write([]byte{0x03})
-	return err
+
+	if _, err := s.stdin.Write([]byte{0x03}); err != nil {
+		return err
+	}
+	// Write the probe immediately: the line discipline consumes ^C as a signal
+	// (it is not part of the input line the shell reads), so the probe cannot
+	// be merged into the aborted command. Verified on bash, zsh and dash with
+	// zero delay between the two writes.
+	//
+	// Done under mu: a dispatch cannot start in this window because it requires
+	// the same lock, and the pending command is still set, so the probe's frame
+	// is always attributed to it.
+	if _, err := s.stdin.Write([]byte(s.probePayload(s.pending.token))); err != nil {
+		return err
+	}
+	return nil
 }
 
 // CommandOutput is the result returned by Run().
@@ -791,26 +867,114 @@ func (s *PersistentShell) Close() {
 
 // ── Command payload construction ──────────────────────────────────────
 
+// buildPayload renders one command for the persistent shell.
+//
+// The framing sentinels are NOT written literally in the payload: they live in
+// the shell variables __rbsh_st/__rbsh_dn, seeded once by initPayload. A shell
+// that echoes its input (zsh's ZLE does, even with stty -echo) therefore cannot
+// reproduce a sentinel, so an echoed payload can never be mistaken for command
+// framing. Everything here is POSIX sh — no PS1, PROMPT_COMMAND, trap, or
+// readline/zle dependency.
 func (s *PersistentShell) buildPayload(command, token string) []byte {
 	quoted := bashQuote(command)
-	// PS1 comes FIRST so the assignment completes before the interruptible
-	// part of the line. Single-quoted: bash parameter-expands $PWD when the
-	// prompt is printed, handing scanLocked the post-interrupt cwd.
-	idlePS1 := fmt.Sprintf("PS1='%s%s:$PWD%s' ", idlePrefix, token, idleSuffix)
 	payload := fmt.Sprintf(
-		idlePS1+"; "+
-			"__rbsh_opts=$-; "+
-			"case $__rbsh_opts in *e*) set +e; __rbsh_restore_e=1;; *) __rbsh_restore_e=0;; esac; "+
+		"__rbsh_tok=%s; "+
+			"__rbsh_o=$-; "+
+			"case $__rbsh_o in *e*) set +e; __rbsh_re=1;; *) __rbsh_re=0;; esac; "+
 			"__rbsh_cmd=%s; "+
-			"printf '%s:%s__\\n'; "+
+			"printf '%%s:%%s__\\n' \"$__rbsh_st\" \"$__rbsh_tok\"; "+
 			"eval \"$__rbsh_cmd\"; "+
-			"__rbsh_ec=$?; "+
-			"printf '%s:%s:%%s:CWD:%%s__\\n' \"$__rbsh_ec\" \"$PWD\"; "+
-			"[ \"$__rbsh_restore_e\" = 1 ] && set -e; "+
-			"unset __rbsh_cmd __rbsh_ec __rbsh_opts __rbsh_restore_e\n",
-		quoted, startPrefix, token, donePrefix, token,
+			"__rbsh_e=$?; "+
+			"printf '%%s:%%s:%%s:CWD:%%s__\\n' \"$__rbsh_dn\" \"$__rbsh_tok\" \"$__rbsh_e\" \"$PWD\"; "+
+			"[ \"$__rbsh_re\" = 1 ] && set -e; "+
+			"unset __rbsh_cmd __rbsh_e __rbsh_o __rbsh_re\n",
+		token, quoted,
 	)
 	return []byte(payload)
+}
+
+// initPayload seeds the sentinel variables. Sent once when the shell starts;
+// its own echo is harmless because no command is pending yet.
+func initPayload() string {
+	return fmt.Sprintf("__rbsh_st=%s; __rbsh_dn=%s; true",
+		bashQuote(startPrefix), bashQuote(donePrefix))
+}
+
+// seedSentinels installs the framing variables and proves they are in effect
+// before the shell is used, re-sending the init line when a slow login banner
+// consumed it. It deliberately does NOT use Run(): Run's framing depends on
+// exactly the variables being installed, so seeding through it would be
+// circular. Instead it writes a one-shot line carrying its own unique marker
+// and waits for that marker to come back, which proves both that the line was
+// executed and that the variables are set.
+func (s *PersistentShell) seedSentinels() error {
+	const attempts = 5
+	var lastErr error
+
+	for i := 0; i < attempts; i++ {
+		probe := randomToken()[:16]
+		line := initPayload() + "; " +
+			fmt.Sprintf("printf 'RBSET:%s:%%s:%%s\\n' \"$__rbsh_st\" \"$__rbsh_dn\"", probe)
+
+		if err := s.sendInit(line); err != nil {
+			return fmt.Errorf("seed sentinels: %w", err)
+		}
+
+		got, err := s.waitForMarker(probe, 15*time.Second)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		want := fmt.Sprintf("RBSET:%s:%s:%s", probe, startPrefix, donePrefix)
+		if strings.TrimSpace(got) == want {
+			return nil
+		}
+		lastErr = fmt.Errorf("sentinels not set (shell reported %q)", strings.TrimSpace(got))
+	}
+	return fmt.Errorf("shell init failed after %d attempts: %w", attempts, lastErr)
+}
+
+// waitForMarker waits until the marker line has been printed and returns the
+// full line. It scans s.buf directly, independent of command framing.
+func (s *PersistentShell) waitForMarker(probe string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	prefix := []byte("RBSET:" + probe + ":")
+
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		closed := s.closed
+		idx := bytes.Index(s.buf, prefix)
+		var line string
+		if idx >= 0 {
+			rest := s.buf[idx:]
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				line = string(rest[:nl])
+				s.buf = s.buf[idx+nl+1:]
+			}
+		}
+		s.mu.Unlock()
+
+		if closed {
+			return "", fmt.Errorf("remote shell closed during init")
+		}
+		if line != "" {
+			return line, nil
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	return "", fmt.Errorf("no init response within %v", timeout)
+}
+
+// probePayload reports a well-formed done frame for the pending token with the
+// interrupt exit code and the shell's current cwd. It is written to the shell
+// after ^C when the payload line was aborted (all shells abort it), which is
+// the only portable way to learn how an interrupted command ended: the shell
+// reprints a prompt but that is presentation, not protocol.
+func (s *PersistentShell) probePayload(token string) string {
+	return fmt.Sprintf(
+		"printf '%%s:%%s:%d:CWD:%%s__\\n' \"$__rbsh_dn\" %s \"$PWD\"\n",
+		interruptExitCode, token,
+	)
 }
 
 func (s *PersistentShell) donePattern(token string) *regexp.Regexp {
@@ -949,6 +1113,17 @@ func (s *PersistentShell) cleanOutput(raw []byte, command, token string) string 
 
 	text := normalizeOutput(raw)
 	lines := strings.Split(text, "\n")
+
+	// Strip leading start-sentinel lines. The done regex is non-greedy, so it
+	// anchors on the FIRST start sentinel in the buffer; when the shell echoes
+	// the payload line (zsh's ZLE does, even with stty -echo) that echo can
+	// contain a contiguous sentinel copy, and the captured group then begins
+	// with it. The token makes this unambiguous — a real command printing
+	// "__RBSH_START__:<token>__" as its first line is not a concern.
+	startLine := startPrefix + ":" + token + "__"
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == startLine {
+		lines = lines[1:]
+	}
 
 	// Strip leading blank lines (typically just the newline after the
 	// start sentinel that the regex consumed).
